@@ -128,3 +128,74 @@ def test_large_graph_status_sanity():
     wall = time.time() - t0
     assert wall < 5.0, f"status took {wall:.2f}s on 150-task graph"
     assert len(sv.tasks) >= 1
+
+
+def test_repair_frontiers_and_owners_are_scoped_to_one_graph():
+    os_ = AgentOS(":memory:")
+    try:
+        goals = {}
+        for name in ("A", "B"):
+            agent = f"coder-{name}"
+            os_.add_agent(Agent(agent, specializations=("python",)))
+            goal = goals[name] = os_.goal(name)
+            # Same task ID in both graphs, with different owners.
+            goal.task(
+                "common",
+                agent=agent,
+                verify=scripted_executor(artifact_id=f"shared-{name}", version=1),
+            )
+            goal.task(
+                f"T{name}", agent=agent, verify=scripted_executor(artifact_id=name, version=1)
+            )
+            os_.run(goal, max_dispatches=4)
+
+        change_a = os_.observe_artifact(goals["A"], "A", 2, b"changed")
+        os_.repair(goals["A"], observation=change_a)
+        assert os_.status_view("B").repair_frontier == []
+        assert os_.status_view("A").owner_by_task["common"] == "coder-A"
+        assert os_.status_view("B").owner_by_task["common"] == "coder-B"
+
+        change_b = os_.observe_artifact(goals["B"], "B", 2, b"changed")
+        os_.repair(goals["B"], observation=change_b)
+        assert os_.status_view("A").repair_frontier == ["TA"]
+        assert os_.status_view("B").repair_frontier == ["TB"]
+        os_.clear_repair("A")
+        assert os_.status_view("B").repair_frontier == ["TB"]
+    finally:
+        os_.close()
+
+
+def test_status_indexes_edges_for_repair_and_reopened_views(monkeypatch):
+    os_, _ = _make_os_with_repair()
+    original = os_.vpg.snapshot_projection
+    passes = 0
+
+    class CountingEdges(list):
+        def __iter__(self):
+            nonlocal passes
+            passes += 1
+            return super().__iter__()
+
+    def snapshot(graph_id):
+        nodes, edges = original(graph_id)
+        return nodes, CountingEdges(edges)
+
+    try:
+        # Count only the status projection. The VPG has its own independent
+        # snapshot and edge pass inside query_ready_frontier.
+        ready = list(os_.vpg.query_ready_frontier(os_._gid_for("G")))
+        monkeypatch.setattr(os_.vpg, "query_ready_frontier", lambda gid: ready)
+        monkeypatch.setattr(os_.vpg, "snapshot_projection", snapshot)
+        for clear in (False, True):
+            if clear:
+                os_.clear_repair()
+            passes = 0
+            status = os_.status_view("G")
+            assert 0 < passes <= 2
+            assert status.tasks["T3"]["artifact"] == "b.md"
+            assert status.tasks["T3"]["artifact_version"] == 1
+            assert status.repair_frontier == ["T1"]
+            assert status.tasks["T1"]["in_repair_frontier"]
+            assert [item["dep"] for item in status.blocked["T2"]] == ["T1"]
+    finally:
+        os_.close()
