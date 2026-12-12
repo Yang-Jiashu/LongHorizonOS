@@ -325,3 +325,44 @@ def test_nograph_path_remains_available():
     k = create_kernel(":memory:")
     v = VerifiedProgressRuntime(":memory:")
     assert k and v  # execution + semantic runtimes usable without the SDK facade
+
+
+@pytest.mark.parametrize("stage", ["serialize", "sync", "replace"])
+def test_failed_save_keeps_previous_manifest(tmp_path, monkeypatch, stage):
+    import json
+    import os
+
+    manifest = tmp_path / "nested" / "run.json"
+    os_ = AgentOS(str(tmp_path / "state.sqlite"))
+    try:
+        os_.add_agent(Agent("a", specializations=("python",)))
+        goal = os_.goal("G")
+        goal.task("T1", agent="a", verify=scripted_executor(artifact_id="x", version=1))
+        os_.run(goal, max_dispatches=2)
+        os_.save_run(str(manifest))
+        before = manifest.read_bytes()
+
+        def fail(*args, **kwargs):
+            if stage == "serialize":
+                args[1].write("{")
+            raise OSError("injected failure")
+
+        with monkeypatch.context() as patch:
+            target, name = {
+                "serialize": (json, "dump"),
+                "sync": (os, "fsync"),
+                "replace": (os, "replace"),
+            }[stage]
+            patch.setattr(target, name, fail)
+            with pytest.raises(OSError, match="injected failure"):
+                os_.save_run(str(manifest))
+        assert list(manifest.parent.iterdir()) == [manifest]
+        assert manifest.read_bytes() == before
+    finally:
+        os_.close()
+
+    reopened = AgentOS.open_run(str(manifest))
+    try:
+        assert reopened.status_view("G").verified == ["T1"]
+    finally:
+        reopened.close()

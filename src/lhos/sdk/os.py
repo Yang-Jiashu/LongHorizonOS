@@ -1398,7 +1398,7 @@ class AgentOS:
         self._next_artifact_version: dict[str, int] = {}
         self._goals: dict[str, Goal] = {}
         self._goal_gid: dict[str, str] = {}
-        self._last_repair: RepairOutcome | None = None
+        self._last_repair_by_graph: dict[str, RepairOutcome] = {}
         # Harnesses are execution units managed by the OS control plane.
         # Registration is deliberately in-memory: the Harness owns its own
         # session/checkpoint durability, while Scheduler/VPG remain the
@@ -8909,7 +8909,7 @@ class AgentOS:
                 )
             ),
         )
-        self._last_repair = outcome
+        self._last_repair_by_graph[gid] = outcome
         return outcome
 
     def reconcile_observation(
@@ -9511,7 +9511,7 @@ class AgentOS:
                         dict(item) for item in tuple(causes_payload) if isinstance(item, Mapping)
                     ],
                 )
-                self._last_repair = replayed
+                self._last_repair_by_graph[gid] = replayed
                 return replayed
             return None
 
@@ -9549,12 +9549,15 @@ class AgentOS:
             if replayed is not None:
                 return replayed
             raise
-        self._last_repair = outcome
+        self._last_repair_by_graph[gid] = outcome
         return outcome
 
-    def clear_repair(self) -> None:
-        """Clear the last D3 repair overlay (used after reclosure)."""
-        self._last_repair = None
+    def clear_repair(self, goal_id: str | None = None) -> None:
+        """Clear one goal's D3 overlay after reclosure, or all overlays if omitted."""
+        if goal_id is None:
+            self._last_repair_by_graph.clear()
+        elif (gid := self._gid_for(goal_id)) is not None:
+            self._last_repair_by_graph.pop(gid, None)
 
     # ── real workspace <-> ArtifactVersion bridge (E2, §15/§16) ─────────────
     def register_workspace_artifact(self, workspace, rel: str, version: int) -> str:
@@ -9661,8 +9664,22 @@ class AgentOS:
             ],
         }
         manifest_file.parent.mkdir(parents=True, exist_ok=True)
-        with open(manifest_file, "w", encoding="utf-8") as f:
-            json.dump(manifest, f, indent=2)
+        # Stage beside the manifest for a same-filesystem atomic replacement.
+        # Close the staged file before renaming it for Windows compatibility.
+        staged_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=manifest_file.parent, delete=False
+            ) as staged:
+                staged_path = Path(staged.name)
+                json.dump(manifest, staged, indent=2)
+                staged.flush()
+                os.fsync(staged.fileno())
+            os.replace(staged_path, manifest_file)
+        except BaseException:
+            if staged_path is not None:
+                staged_path.unlink(missing_ok=True)
+            raise
 
     def _serialize_goal(self, g: Goal) -> dict:
         return {
